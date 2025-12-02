@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Admin — Manage Locations & Attendance</title>
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    /* page-specific tweaks */
+    .controls-row{display:flex;gap:8px;align-items:center;margin-top:8px;}
+    #logsTable{width:100%;border-collapse:collapse;margin-top:8px}
+    #logsTable th, #logsTable td{padding:8px;border-bottom:1px solid rgba(14,42,71,0.04);text-align:left;font-size:13px}
+    .filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+    .small-muted{font-size:13px;color:#6b7280}
+    .top-actions{display:flex;gap:8px;align-items:center}
+    .csv-btn{background:#0b8f86;color:#fff;padding:8px 10px;border-radius:8px;border:0;cursor:pointer}
+  </style>
+</head>
+<body>
+  <header class="header">
+    <h1>Admin — Manage Locations & Attendance</h1>
+    <div class="auth">
+      <input id="adminEmail" placeholder="Admin Email">
+      <input id="adminPassword" placeholder="Password" type="password">
+      <button id="adminLogin">Login</button>
+      <button id="logoutBtn" style="display:none;">Logout</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- LEFT: Location Manager -->
+    <section class="left">
+      <div class="card">
+        <h2>Create / Update Location</h2>
+        <label>Name of Location
+          <input id="locName" placeholder="Example: Engineering Block">
+        </label>
+
+        <label>Radius (meters)
+          <input id="radius" type="range" min="10" max="500" value="50">
+          <span id="radiusVal">50</span> m
+        </label>
+
+        <p class="muted">Click the map to set center. Drag marker to fine-tune.</p>
+
+        <div class="controls-row">
+          <button id="saveLoc">Save Location</button>
+          <div id="adminMsg" class="small-muted"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Existing Locations</h2>
+        <ul id="locationsList" class="list"></ul>
+      </div>
+    </section>
+
+    <!-- RIGHT: Map + Attendance Dashboard -->
+    <section class="right">
+      <div id="mapAdmin" style="height:40vh; border-radius:10px;"></div>
+
+      <div class="card" style="margin-top:12px">
+        <div class="top-actions" style="justify-content:space-between;align-items:center">
+          <h2 style="margin:0">Attendance Logs</h2>
+          <div>
+            <button id="refreshLogs" class="secondary">Refresh</button>
+            <button id="exportCsv" class="csv-btn">Export CSV</button>
+          </div>
+        </div>
+
+        <div class="filters" style="margin-top:8px">
+          <select id="filterLocation"><option value="">All locations</option></select>
+          <select id="filterStatus"><option value="">All status</option><option value="present">Present</option><option value="outside">Outside</option></select>
+          <input id="filterFrom" type="date">
+          <input id="filterTo" type="date">
+          <input id="filterSearch" placeholder="Search user name or id" style="min-width:160px;padding:8px;border-radius:8px;border:1px solid #e6eef6">
+          <button id="applyFilters" class="secondary">Apply</button>
+        </div>
+
+        <div id="logsWrap" style="overflow:auto;max-height:40vh">
+          <table id="logsTable">
+            <thead>
+              <tr><th>ID</th><th>User</th><th>Location</th><th>Distance (m)</th><th>Status</th><th>Timestamp (UTC)</th></tr>
+            </thead>
+            <tbody id="logsBody">
+              <tr><td colspan="6" class="small-muted">No logs loaded.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Leaflet JS -->
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+  <script>
+    // ========== Session + API helper ==========
+    let adminToken = localStorage.getItem('sa_token') || null;
+    let role = localStorage.getItem('sa_role') || null;
+
+    async function api(path, opts = {}) {
+      opts.headers = opts.headers || {};
+      if (adminToken) opts.headers['Authorization'] = 'Bearer ' + adminToken;
+      const res = await fetch('/api' + path, opts);
+      return res.json();
+    }
+
+    // ========== DOM refs ==========
+    const adminEmail = document.getElementById('adminEmail');
+    const adminPassword = document.getElementById('adminPassword');
+    const adminLogin = document.getElementById('adminLogin');
+    const logoutBtn = document.getElementById('logoutBtn');
+    const adminMsg = document.getElementById('adminMsg');
+
+    const locationsList = document.getElementById('locationsList');
+    const saveLocBtn = document.getElementById('saveLoc');
+    const locNameInput = document.getElementById('locName');
+    const radiusInput = document.getElementById('radius');
+    const radiusVal = document.getElementById('radiusVal');
+
+    const filterLocation = document.getElementById('filterLocation');
+    const filterStatus = document.getElementById('filterStatus');
+    const filterFrom = document.getElementById('filterFrom');
+    const filterTo = document.getElementById('filterTo');
+    const filterSearch = document.getElementById('filterSearch');
+    const applyFilters = document.getElementById('applyFilters');
+    const refreshLogs = document.getElementById('refreshLogs');
+    const exportCsv = document.getElementById('exportCsv');
+
+    const logsBody = document.getElementById('logsBody');
+
+    // ========== Map setup ==========
+    const map = L.map('mapAdmin').setView([12.97,77.59],15);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19}).addTo(map);
+
+    let centerMarker=null, circle=null, currentLatLng={lat:12.97,lng:77.59};
+
+    function ensureMarker(){
+      if(!centerMarker){
+        centerMarker = L.marker([currentLatLng.lat,currentLatLng.lng],{draggable:true}).addTo(map);
+        centerMarker.on('drag', e => { const p=e.target.getLatLng(); currentLatLng={lat:p.lat,lng:p.lng}; updateCircle(); });
+      }
+      if(!circle){
+        const r = Number(radiusInput.value);
+        circle = L.circle([currentLatLng.lat,currentLatLng.lng],{radius:r}).addTo(map);
+      }
+    }
+    function updateCircle(){ const r=Number(radiusInput.value); if(circle){ circle.setLatLng([currentLatLng.lat,currentLatLng.lng]); circle.setRadius(r);} if(centerMarker) centerMarker.setLatLng([currentLatLng.lat,currentLatLng.lng]); radiusVal.innerText = r; }
+    map.on('click', e => { currentLatLng={lat:e.latlng.lat,lng:e.latlng.lng}; ensureMarker(); updateCircle(); map.setView(e.latlng,17); });
+    radiusInput.addEventListener('input', updateCircle);
+
+    // ========== Load locations and populate left list + filter dropdown ==========
+    async function loadLocations(){
+      adminMsg.innerText = '';
+      try {
+        const locs = await api('/locations');
+        locationsList.innerHTML = '';
+        // clear map layer
+        if(window._adminLayer) { window._adminLayer.clearLayers(); } else { window._adminLayer = L.layerGroup().addTo(map); }
+        // reset filter dropdown
+        filterLocation.innerHTML = '<option value="">All locations</option>';
+        if (!Array.isArray(locs)) return;
+        locs.forEach(l=>{
+          // left list entry
+          const li = document.createElement('li'); li.className='list-item';
+          li.innerHTML = `<strong>${l.name}</strong><br>${l.latitude.toFixed(5)}, ${l.longitude.toFixed(5)} — ${l.radius_m} m
+            <div class="row" style="margin-top:8px">
+              <button data-id="${l.id}" class="goto">Go</button>
+              <button data-id="${l.id}" class="delete">Delete</button>
+              <button data-id="${l.id}" class="edit">Edit</button>
+            </div>`;
+          locationsList.appendChild(li);
+
+          // add filter option
+          const opt = document.createElement('option'); opt.value = l.id; opt.text = l.name; filterLocation.appendChild(opt);
+
+          // map circle
+          const c = L.circle([l.latitude,l.longitude],{radius:l.radius_m});
+          c.bindPopup(l.name);
+          window._adminLayer.addLayer(c);
+        });
+
+        // attach handlers
+        document.querySelectorAll('.goto').forEach(b=>b.addEventListener('click', async ev=>{
+          const id = ev.target.dataset.id;
+          const locs = await api('/locations'); const f = locs.find(x=>String(x.id)===String(id));
+          if(f) map.setView([f.latitude,f.longitude],17);
+        }));
+        document.querySelectorAll('.delete').forEach(b=>b.addEventListener('click', async ev=>{
+          if(!adminToken) return alert('login first');
+          if(!confirm('Delete this location?')) return;
+          const id = ev.target.dataset.id;
+          const r = await api('/locations/'+id,{method:'DELETE'});
+          if(r.error) adminMsg.innerText = r.error; else { adminMsg.innerText='Deleted'; loadLocations(); }
+        }));
+        document.querySelectorAll('.edit').forEach(b=>b.addEventListener('click', async ev=>{
+          const id = ev.target.dataset.id;
+          const locs = await api('/locations'); const f = locs.find(x=>String(x.id)===String(id));
+          if(!f) return;
+          locNameInput.value = f.name; radiusInput.value = f.radius_m; radiusVal.innerText = f.radius_m;
+          currentLatLng = {lat:f.latitude,lng:f.longitude}; ensureMarker(); updateCircle(); map.setView([f.latitude,f.longitude],17);
+          saveLocBtn.innerText = 'Update Location'; saveLocBtn.dataset.editId = id;
+        }));
+
+      } catch(err) {
+        adminMsg.innerText = 'Could not load locations';
+      }
+    }
+
+    // ========== Create / Update location ==========
+    saveLocBtn.addEventListener('click', async ()=>{
+      if(!adminToken) return alert('login first');
+      const name = locNameInput.value.trim(); const radius = Number(radiusInput.value);
+      if(!name) return alert('name required');
+      ensureMarker();
+      const payload = { name, latitude: currentLatLng.lat, longitude: currentLatLng.lng, radius_m: radius };
+      const btn = saveLocBtn;
+      if(btn.dataset.editId){
+        const id = btn.dataset.editId;
+        if(!confirm('Confirm update (old location will be replaced)?')) return;
+        await api('/locations/' + id, { method: 'DELETE' });
+        const r = await api('/locations', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+        if(r.error) adminMsg.innerText = r.error; else { adminMsg.innerText = 'Updated'; btn.innerText='Save Location'; delete btn.dataset.editId; locNameInput.value=''; loadLocations(); }
+        return;
+      }
+      const r = await api('/locations', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload) });
+      if(r.error) adminMsg.innerText = r.error; else { adminMsg.innerText = 'Saved'; locNameInput.value=''; loadLocations(); }
+    });
+
+    // ========== Attendance logs ==========
+    let cachedLogs = []; // raw rows
+    async function loadLogs(){
+      logsBody.innerHTML = '<tr><td colspan="6" class="small-muted">Loading...</td></tr>';
+      try {
+        const rows = await api('/attendance/all');
+        if(!Array.isArray(rows)) { logsBody.innerHTML = '<tr><td colspan="6" class="small-muted">No logs</td></tr>'; return; }
+        cachedLogs = rows;
+        renderLogs(rows);
+      } catch(err) {
+        logsBody.innerHTML = '<tr><td colspan="6" class="small-muted">Failed to load logs</td></tr>';
+      }
+    }
+
+    function renderLogs(rows){
+      if(!rows || rows.length===0){ logsBody.innerHTML = '<tr><td colspan="6" class="small-muted">No records</td></tr>'; return; }
+      logsBody.innerHTML = '';
+      rows.forEach(r=>{
+        const tr = document.createElement('tr');
+        tr.innerHTML = `<td>${r.id}</td><td>${r.user_name || r.user_id}</td><td>${r.location_name || r.location_id}</td><td>${Number(r.distance_m).toFixed(1)}</td><td>${r.status}</td><td>${new Date(r.timestamp).toISOString()}</td>`;
+        logsBody.appendChild(tr);
+      });
+    }
+
+    // ========== Filters & CSV ==========
+    function applyClientFilters(){
+      let rows = cachedLogs.slice();
+      const loc = filterLocation.value;
+      const status = filterStatus.value;
+      const from = filterFrom.value ? new Date(filterFrom.value) : null;
+      const to = filterTo.value ? new Date(filterTo.value) : null;
+      const search = filterSearch.value.trim().toLowerCase();
+
+      if(loc) rows = rows.filter(r => String(r.location_id) === String(loc));
+      if(status) rows = rows.filter(r => String(r.status) === String(status));
+      if(from) rows = rows.filter(r => new Date(r.timestamp) >= from);
+      if(to) { const toEnd = new Date(filterTo.value); toEnd.setHours(23,59,59,999); rows = rows.filter(r => new Date(r.timestamp) <= toEnd); }
+      if(search) rows = rows.filter(r => (r.user_name && r.user_name.toLowerCase().includes(search)) || String(r.user_id).includes(search) );
+
+      renderLogs(rows);
+    }
+
+    function downloadCsv(rows){
+      if(!rows || rows.length===0) return alert('No rows to export');
+      const headers = ['id','user_id','user_name','location_id','location_name','distance_m','status','timestamp'];
+      const lines = [headers.join(',')];
+      rows.forEach(r=>{
+        const line = headers.map(h => {
+          let v = r[h] === undefined || r[h] === null ? '' : String(r[h]);
+          v = v.replace(/"/g, '""');
+          if(v.includes(',') || v.includes('"') || v.includes('\n')) v = `"${v}"`;
+          return v;
+        }).join(',');
+        lines.push(line);
+      });
+      const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href = url; a.download = 'attendance_logs.csv'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    }
+
+    // ========== Login / Logout ==========
+    adminLogin.addEventListener('click', async ()=>{
+      const email = adminEmail.value.trim(), password = adminPassword.value;
+      if(!email || !password) { adminMsg.innerText = 'Enter email & password'; return; }
+      try {
+        const res = await fetch('/api/login',{ method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ email, password })});
+        const j = await res.json();
+        if(j.token && j.role === 'admin'){ adminToken = j.token; role = j.role; localStorage.setItem('sa_token', adminToken); localStorage.setItem('sa_role', role); adminMsg.innerText = 'Logged in'; adminLogin.style.display='none'; logoutBtn.style.display='inline-block'; adminEmail.style.display='none'; adminPassword.style.display='none'; await loadLocations(); await loadLogs(); } else if(j.token){ adminMsg.innerText = 'Not an admin account'; } else { adminMsg.innerText = j.error || 'Login failed'; }
+      } catch(err){ adminMsg.innerText = 'Login error'; }
+    });
+
+    logoutBtn.addEventListener('click', ()=>{ adminToken = null; role = null; localStorage.removeItem('sa_token'); localStorage.removeItem('sa_role'); adminMsg.innerText = 'Logged out'; logoutBtn.style.display='none'; adminLogin.style.display='inline-block'; adminEmail.style.display=''; adminPassword.style.display=''; });
+
+    // ========== Events ==========
+    applyFilters.addEventListener('click', applyClientFilters);
+    refreshLogs.addEventListener('click', async ()=>{ await loadLocations(); await loadLogs(); adminMsg.innerText='Refreshed'; });
+    exportCsv.addEventListener('click', ()=>{ // export currently rendered rows
+      // gather rows currently visible in table
+      const trs = Array.from(logsBody.querySelectorAll('tr'));
+      if(trs.length === 0) return alert('No rows');
+      // map displayed rows back to cachedLogs by id
+      const visibleIds = trs.map(tr => tr.children[0].innerText);
+      const rows = cachedLogs.filter(r => visibleIds.includes(String(r.id)));
+      downloadCsv(rows);
+    });
+
+    // ========== Init ==========
+    (function init(){
+      if(adminToken && role === 'admin'){ adminMsg.innerText='Restored session'; adminLogin.style.display='none'; logoutBtn.style.display='inline-block'; adminEmail.style.display='none'; adminPassword.style.display='none'; loadLocations(); loadLogs(); } else { loadLocations(); }
+    })();
+  </script>
+</body>
+</html>

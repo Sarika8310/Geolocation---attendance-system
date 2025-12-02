@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Smart Attendance — Login / Student</title>
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+  <style>
+    /* small page-specific tweaks */
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; margin:0; background:#f6f9f8; }
+    .header { padding:16px; background:#0b5; color:#fff; display:flex; align-items:center; justify-content:space-between; }
+    .container { display:flex; gap:18px; padding:18px; max-width:1200px; margin:18px auto; }
+    .left { flex:0 0 380px; min-height:500px; }
+    .right { flex:1; }
+    .card { background:#fff; border-radius:8px; padding:14px; box-shadow:0 6px 18px rgba(10,10,10,0.06); }
+    input, select, button { padding:8px 10px; border-radius:6px; border:1px solid #ddd; font-size:15px; }
+    .row { display:flex; gap:8px; align-items:center; }
+    .muted { color:#666; font-size:14px; margin-top:8px; }
+    .secondary { background:#eef6f5; color:#064; border:1px solid #cfe; }
+    #result { margin-top:8px; white-space:pre-wrap; color:#222; }
+    #historyList { max-height:220px; overflow:auto; padding-top:8px; }
+    .role-select { margin-bottom:12px; }
+    .logout { margin-left:8px; }
+    .hint { font-size:12px; color:#888; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div><strong>Smart Attendance System</strong></div>
+    <div id="topControls"></div>
+  </header>
+
+  <main class="container">
+    <section class="left">
+      <div class="card">
+        <h2>Sign in</h2>
+
+        <div class="role-select">
+          <label><input type="radio" name="role" value="student" checked> Student</label>
+          <label style="margin-left:12px;"><input type="radio" name="role" value="admin"> Admin</label>
+        </div>
+
+        <label style="display:block; margin-bottom:8px;">
+          Email
+          <!-- placeholder updated to show example seeded emails -->
+          <input id="email" placeholder="e.g. sarika@presidencyuniversity.in or admin@presidencyuniversity.in" style="width:100%; margin-top:6px;">
+        </label>
+
+        <label style="display:block; margin-bottom:8px;">
+          Password
+          <input id="password" placeholder="Password" type="password" style="width:100%; margin-top:6px;">
+        </label>
+
+        
+
+        <div class="row" style="margin-top:10px;">
+          <button id="loginBtn">Login</button>
+          <button id="gotoAdmin" style="display:none;" class="secondary">Open Admin Console</button>
+        </div>
+
+        <div id="result" class="muted">Select role and login</div>
+      </div>
+
+      <div id="postLogin" style="margin-top:12px"></div>
+    </section>
+
+    <section class="right">
+      <div id="map" style="height:72vh; border-radius:10px;" class="card"></div>
+    </section>
+  </main>
+
+  <!-- Leaflet JS -->
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+
+  <script>
+    // ======= Session & API helper =======
+    let token = localStorage.getItem('sa_token') || null;
+    let userRole = localStorage.getItem('sa_role') || null;
+
+    async function api(path, opts = {}) {
+      opts.headers = opts.headers || {};
+      if (token) opts.headers['Authorization'] = 'Bearer ' + token;
+      const res = await fetch('/api' + path, opts);
+      const contentType = res.headers.get('content-type') || '';
+      if (contentType.includes('application/json')) return await res.json();
+      return {};
+    }
+
+    // ======= Map setup =======
+    const map = L.map("map").setView([13.14728, 77.56692], 16);
+    L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 }).addTo(map);
+    if (!window._locLayer) window._locLayer = L.layerGroup().addTo(map);
+
+    // ======= DOM refs =======
+    const emailInput = document.getElementById('email');
+    const passInput = document.getElementById('password');
+    const loginBtn = document.getElementById('loginBtn');
+    const resultEl = document.getElementById('result');
+    const gotoAdmin = document.getElementById('gotoAdmin');
+    const postLogin = document.getElementById('postLogin');
+    const topControls = document.getElementById('topControls');
+
+    // ======= Utility =======
+    function getSelectedRole() {
+      const r = document.querySelector('input[name="role"]:checked');
+      return r ? r.value : 'student';
+    }
+
+    function showResult(msg, isError = false) {
+      resultEl.innerText = msg;
+      resultEl.style.color = isError ? '#b00' : '#222';
+    }
+
+    // ======= Load locations on map and into UI =======
+    async function loadLocations() {
+      try {
+        const locs = await api('/locations');
+        window._locLayer.clearLayers();
+        if (!Array.isArray(locs)) return;
+        locs.forEach(l => {
+          const c = L.circle([l.latitude, l.longitude], { radius: l.radius_m });
+          c.bindPopup(`<strong>${l.name}</strong><br>${l.radius_m} m`);
+          window._locLayer.addLayer(c);
+        });
+        if (locs.length) map.setView([locs[0].latitude, locs[0].longitude], 16);
+      } catch (e) {
+        console.error('loadLocations error', e);
+      }
+    }
+
+    // ======= Login helper with robust error handling =======
+    async function loginRequest(email, password) {
+      try {
+        const resp = await fetch('/api/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password })
+        });
+        const json = await resp.json().catch(() => ({ error: 'invalid json response' }));
+        return { ok: resp.ok, status: resp.status, json };
+      } catch (err) {
+        return { ok: false, status: 0, json: { error: 'network or server unreachable' } };
+      }
+    }
+
+    // ======= Handle login button =======
+    loginBtn.addEventListener('click', async () => {
+      const email = emailInput.value.trim();
+      const password = passInput.value;
+      const role = getSelectedRole();
+
+      showResult('Logging in...', false);
+
+      if (!email || !password) {
+        showResult('Enter email and password', true);
+        return;
+      }
+
+      const res = await loginRequest(email, password);
+      if (!res.ok) {
+        const err = res.json && res.json.error ? res.json.error : `Login failed (status ${res.status})`;
+        showResult(err, true);
+        return;
+      }
+
+      const body = res.json;
+      if (!body.token) {
+        showResult(body.error || 'Login failed (no token)', true);
+        return;
+      }
+
+      token = body.token;
+      userRole = role === 'admin' ? 'admin' : (body.role || 'student');
+      localStorage.setItem('sa_token', token);
+      localStorage.setItem('sa_role', userRole);
+
+      showResult('Login successful');
+
+      if (userRole === 'admin') {
+        // redirect to admin console
+        window.location.href = '/admin.html';
+        return;
+      }
+
+      // student: show quick controls and student view
+      renderStudentControls();
+      await loadHistory();
+    });
+
+    // ======= Render student controls after login =======
+    function renderStudentControls() {
+      postLogin.innerHTML = '';
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.innerHTML = `
+        <h3>Student Panel</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <select id="locationSelect" style="flex:1; padding:8px; border-radius:6px;"></select>
+        </div>
+        <div class="row">
+          <button id="checkinBtn">Check In (GPS)</button>
+          <button id="demoCheckIn" class="secondary">Demo Check-In</button>
+          <button id="refreshBtn" class="secondary">Refresh</button>
+        </div>
+        <div id="resultStudent" class="muted"></div>
+        <div style="margin-top:10px;">
+          <h4>My Recent Attendance</h4>
+          <div id="historyList" class="small muted">No records yet</div>
+        </div>
+      `;
+      postLogin.appendChild(card);
+
+      // attach handlers & populate locations
+      document.getElementById('refreshBtn').addEventListener('click', async () => {
+        await populateLocationSelect();
+        await loadHistory();
+      });
+      document.getElementById('demoCheckIn').addEventListener('click', demoCheckInHandler);
+      document.getElementById('checkinBtn').addEventListener('click', realCheckInHandler);
+
+      populateLocationSelect();
+      ensureTopLogout();
+    }
+
+    // ======= Populate location dropdown =======
+    async function populateLocationSelect() {
+      const sel = document.getElementById('locationSelect');
+      if (!sel) return;
+      sel.innerHTML = '<option value="">-- select location --</option>';
+      try {
+        const locs = await api('/locations');
+        if (!Array.isArray(locs)) return;
+        locs.forEach(l => {
+          const opt = document.createElement('option');
+          opt.value = l.id;
+          opt.text = l.name;
+          sel.appendChild(opt);
+        });
+      } catch (e) {
+        console.error('populateLocationSelect error', e);
+      }
+    }
+
+    // ======= Real check-in (uses browser GPS) =======
+    async function realCheckInHandler() {
+      const sel = document.getElementById('locationSelect');
+      if (!sel || !sel.value) return alert('Select a location first');
+      if (!navigator.geolocation) return alert('Geolocation not available');
+
+      const statusEl = document.getElementById('resultStudent');
+      statusEl.innerText = 'Getting GPS...';
+
+    navigator.geolocation.getCurrentPosition(async pos => {
+        const { latitude, longitude } = pos.coords;
+        try {
+          const r = await api('/checkin', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ latitude, longitude, location_id: sel.value })
+          });
+          if (r.error) statusEl.innerText = r.error;
+          else statusEl.innerText = `Status: ${r.status} — ${Number(r.distance_m).toFixed(1)} m`;
+          await loadHistory();
+        } catch (err) {
+          statusEl.innerText = 'Check-in failed';
+        }
+      }, err => {
+        statusEl.innerText = 'GPS error: ' + err.message;
+      }, { enableHighAccuracy: true, timeout: 10000 });
+    }
+
+    // ======= Demo check-in (simulate present at selected location) =======
+    async function demoCheckInHandler() {
+      const sel = document.getElementById('locationSelect');
+      if (!sel || !sel.value) return alert('Select a location first');
+
+      try {
+        const locs = await api('/locations');
+        const loc = (Array.isArray(locs) && locs.find(l => String(l.id) === String(sel.value)));
+        if (!loc) return alert('Location not found');
+
+        const r = await api('/checkin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ latitude: loc.latitude, longitude: loc.longitude, location_id: loc.id })
+        });
+
+        const statusEl = document.getElementById('resultStudent');
+        if (r.error) statusEl.innerText = r.error;
+        else statusEl.innerText = `Demo: ${r.status} — ${Number(r.distance_m).toFixed(1)} m`;
+        await loadHistory();
+      } catch (e) {
+        alert('Demo failed');
+      }
+    }
+
+    // ======= Attendance history for logged-in student =======
+    async function loadHistory() {
+      const list = document.getElementById('historyList');
+      if (!token) { if (list) list.innerText = 'Login to see history'; return; }
+      try {
+        const rows = await api('/attendance/me');
+        if (!Array.isArray(rows) || rows.length === 0) { if (list) list.innerText = 'No attendance records'; return; }
+        list.innerHTML = '';
+        rows.slice(0, 15).forEach(r => {
+          const el = document.createElement('div');
+          el.className = 'small';
+          const time = new Date(r.timestamp).toLocaleString();
+          el.innerText = `${time} — ${r.location_name} — ${r.status} (${Number(r.distance_m).toFixed(1)} m)`;
+          list.appendChild(el);
+        });
+      } catch (e) {
+        if (list) list.innerText = 'Could not fetch history';
+      }
+    }
+
+    // ======= Top logout control =======
+    function ensureTopLogout() {
+      topControls.innerHTML = '';
+      const span = document.createElement('span');
+      span.innerText = token ? ('Logged in as ' + (userRole || 'user')) : '';
+      const btn = document.createElement('button');
+      btn.innerText = 'Logout';
+      btn.className = 'logout';
+      btn.addEventListener('click', () => {
+        token = null; userRole = null;
+        localStorage.removeItem('sa_token'); localStorage.removeItem('sa_role');
+        topControls.innerHTML = '';
+        postLogin.innerHTML = '';
+        showResult('Logged out');
+      });
+      topControls.appendChild(span);
+      topControls.appendChild(btn);
+    }
+
+    // ======= Init on load =======
+    (async function init() {
+      await loadLocations();
+      // if session exists, restore
+      if (token) {
+        showResult('Session restored');
+        // if admin session, redirect to admin console
+        if (userRole === 'admin') {
+          window.location.href = '/admin.html';
+          return;
+        }
+        renderStudentControls();
+        await loadHistory();
+      }
+      // small role-change UX: show gotoAdmin button when admin selected
+      document.querySelectorAll('input[name="role"]').forEach(r => {
+        r.addEventListener('change', () => {
+          gotoAdmin.style.display = (getSelectedRole() === 'admin') ? 'inline-block' : 'none';
+        });
+      });
+      // initially set gotoAdmin visibility
+      gotoAdmin.style.display = (getSelectedRole() === 'admin') ? 'inline-block' : 'none';
+      gotoAdmin.addEventListener('click', () => window.location.href = '/admin.html');
+      ensureTopLogout();
+    })();
+  </script>
+</body>
+</html>
